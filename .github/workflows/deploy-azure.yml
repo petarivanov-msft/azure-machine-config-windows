@@ -1,0 +1,115 @@
+name: "Deploy to Azure (Optional)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_name:
+        description: 'Configuration name'
+        required: true
+        default: 'WindowsFileCompliance'
+        type: choice
+        options:
+          - WindowsSecurityBaseline
+          - WindowsServerHardening
+          - WindowsFileCompliance
+      policy_mode:
+        description: 'Policy mode'
+        required: true
+        default: 'Audit'
+        type: choice
+        options:
+          - Audit
+          - AuditAndSet
+      resource_group:
+        description: 'Target Resource Group'
+        required: true
+      assignment_name:
+        description: 'Policy assignment display name'
+        required: false
+
+env:
+  STORAGE_ACCOUNT: mcpackages
+  CONTAINER_NAME: guestconfiguration
+
+jobs:
+  deploy:
+    name: "Publish & Assign Policy"
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install modules
+        shell: powershell
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name PSDscResources -Force -Scope CurrentUser
+
+      - name: Install modules (pwsh 7)
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name GuestConfiguration, PSDscResources -Force -Scope CurrentUser
+          Install-Module -Name Az.Accounts, Az.Storage, Az.Resources -Force -Scope CurrentUser
+
+      - name: Compile configuration
+        shell: powershell
+        run: |
+          . "examples\${{ inputs.config_name }}.ps1"
+
+      - name: Fix MOF module references
+        shell: pwsh
+        run: |
+          $mof = "./${{ inputs.config_name }}/localhost.mof"
+          (Get-Content $mof -Raw) -replace 'ModuleName = "PSDesiredStateConfiguration"','ModuleName = "PSDscResources"' |
+            Set-Content $mof -NoNewline
+
+      - name: Build package
+        shell: pwsh
+        run: |
+          Rename-Item './${{ inputs.config_name }}/localhost.mof' '${{ inputs.config_name }}.mof' -Force
+          $pkg = New-GuestConfigurationPackage -Name '${{ inputs.config_name }}' `
+            -Configuration './${{ inputs.config_name }}/${{ inputs.config_name }}.mof' `
+            -Path './output' -Type '${{ inputs.policy_mode }}' -Force
+          Write-Host "Package: $($pkg.Path)"
+
+      - name: Login to Azure
+        shell: pwsh
+        run: |
+          $creds = '${{ secrets.AZURE_CREDENTIALS }}' | ConvertFrom-Json
+          $securePassword = ConvertTo-SecureString $creds.clientSecret -AsPlainText -Force
+          $psCred = New-Object System.Management.Automation.PSCredential($creds.clientId, $securePassword)
+          Connect-AzAccount -ServicePrincipal -Credential $psCred -Tenant $creds.tenantId
+          Set-AzContext -Subscription $creds.subscriptionId
+
+      - name: Publish and assign policy
+        shell: pwsh
+        run: |
+          $displayName = if ('${{ inputs.assignment_name }}') { '${{ inputs.assignment_name }}' }
+                         else { 'MC: ${{ inputs.config_name }} (${{ inputs.policy_mode }})' }
+
+          $storageAccount = Get-AzStorageAccount | Where-Object StorageAccountName -eq '${{ env.STORAGE_ACCOUNT }}'
+          $ctx = $storageAccount.Context
+          New-AzStorageContainer -Name '${{ env.CONTAINER_NAME }}' -Context $ctx -ErrorAction SilentlyContinue
+
+          Set-AzStorageBlobContent -File './output/${{ inputs.config_name }}/${{ inputs.config_name }}.zip' `
+            -Container '${{ env.CONTAINER_NAME }}' -Blob '${{ inputs.config_name }}.zip' -Context $ctx -Force
+
+          $sasUri = New-AzStorageBlobSASToken -Container '${{ env.CONTAINER_NAME }}' `
+            -Blob '${{ inputs.config_name }}.zip' -Context $ctx -Permission r `
+            -ExpiryTime (Get-Date).AddYears(3) -FullUri
+
+          $policyDef = New-GuestConfigurationPolicy -PolicyId (New-Guid).Guid `
+            -ContentUri $sasUri -DisplayName $displayName `
+            -Description "Machine Configuration: ${{ inputs.config_name }}" `
+            -Platform Windows -Mode '${{ inputs.policy_mode }}' `
+            -Path './policies' -Version '1.0.0'
+
+          $published = Publish-GuestConfigurationPolicy -Path './policies'
+          $rg = Get-AzResourceGroup -Name '${{ inputs.resource_group }}'
+          New-AzPolicyAssignment -Name "${{ inputs.config_name }}-assignment" `
+            -DisplayName $displayName `
+            -PolicyDefinition (Get-AzPolicyDefinition -Name $published.Name) `
+            -Scope $rg.ResourceId
+
+          Write-Host "✓ Policy published and assigned to ${{ inputs.resource_group }}" -ForegroundColor Green
