@@ -1,0 +1,127 @@
+name: Test Machine Configuration Packages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'examples/**'
+      - '.github/workflows/test-configs.yml'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-windows:
+    name: "Windows — Full Lifecycle"
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PSDscResources (WinPS 5.1)
+        shell: powershell
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name PSDscResources -Force -Scope CurrentUser
+
+      - name: Install GuestConfiguration + PSDscResources (pwsh 7)
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module -Name GuestConfiguration -Force -Scope CurrentUser
+          Install-Module -Name PSDscResources -Force -Scope CurrentUser
+          Write-Host "✓ Modules installed" -ForegroundColor Green
+
+      - name: Compile all examples (WinPS 5.1)
+        shell: powershell
+        run: |
+          foreach ($ex in @(
+            'examples\WindowsSecurityBaseline.ps1',
+            'examples\WindowsServerHardening.ps1',
+            'examples\WindowsFileCompliance.ps1'
+          )) {
+            Write-Host "Compiling $ex..." -ForegroundColor Cyan
+            . $ex
+            $name = [System.IO.Path]::GetFileNameWithoutExtension($ex)
+            if (-not (Test-Path ".\$name\localhost.mof")) { Write-Error "FAIL: $name"; exit 1 }
+            Write-Host "  OK: $name" -ForegroundColor Green
+          }
+
+      - name: Fix MOF module references
+        shell: pwsh
+        run: |
+          foreach ($dir in @('WindowsSecurityBaseline','WindowsServerHardening','WindowsFileCompliance')) {
+            $mof = "./$dir/localhost.mof"
+            if (Test-Path $mof) {
+              (Get-Content $mof -Raw) -replace 'ModuleName = "PSDesiredStateConfiguration"','ModuleName = "PSDscResources"' |
+                Set-Content $mof -NoNewline
+              Write-Host "✓ Fixed $mof"
+            }
+          }
+
+      - name: Package all configs
+        shell: pwsh
+        run: |
+          foreach ($name in @('WindowsSecurityBaseline','WindowsServerHardening','WindowsFileCompliance')) {
+            Write-Host "Packaging $name..." -ForegroundColor Cyan
+            Rename-Item "./$name/localhost.mof" "$name.mof" -Force
+            $pkg = New-GuestConfigurationPackage -Name $name `
+              -Configuration "./$name/$name.mof" `
+              -Path './output' -Type AuditAndSet -Force
+            if (-not (Test-Path $pkg.Path)) { Write-Error "✗ $name"; exit 1 }
+            $size = [math]::Round((Get-Item $pkg.Path).Length / 1KB, 1)
+            Write-Host "  ✓ $name ($size KB)" -ForegroundColor Green
+          }
+
+      - name: "Test: Audit (expect non-compliant)"
+        shell: powershell
+        run: |
+          Import-Module PSDscResources
+          $test = Invoke-DscResource -Name File -ModuleName PSDscResources -Method Test -Property @{
+            DestinationPath = 'C:\ProgramData\MachineConfig\compliance-marker.txt'
+            Contents        = 'Managed by Azure Machine Configuration'
+            Ensure          = 'Present'
+            Type            = 'File'
+          }
+          Write-Host "InDesiredState: $($test.InDesiredState)"
+          if ($test.InDesiredState) { Write-Error "Expected non-compliant"; exit 1 }
+          Write-Host "OK: Correctly non-compliant" -ForegroundColor Green
+
+      - name: "Test: Remediate"
+        shell: powershell
+        run: |
+          Import-Module PSDscResources
+          Invoke-DscResource -Name File -ModuleName PSDscResources -Method Set -Property @{
+            DestinationPath = 'C:\ProgramData\MachineConfig'
+            Ensure          = 'Present'
+            Type            = 'Directory'
+          }
+          Invoke-DscResource -Name File -ModuleName PSDscResources -Method Set -Property @{
+            DestinationPath = 'C:\ProgramData\MachineConfig\compliance-marker.txt'
+            Contents        = 'Managed by Azure Machine Configuration'
+            Ensure          = 'Present'
+            Type            = 'File'
+          }
+          Write-Host "OK: Remediation applied" -ForegroundColor Green
+
+      - name: "Test: Audit (expect compliant)"
+        shell: powershell
+        run: |
+          Import-Module PSDscResources
+          $test = Invoke-DscResource -Name File -ModuleName PSDscResources -Method Test -Property @{
+            DestinationPath = 'C:\ProgramData\MachineConfig\compliance-marker.txt'
+            Contents        = 'Managed by Azure Machine Configuration'
+            Ensure          = 'Present'
+            Type            = 'File'
+          }
+          Write-Host "InDesiredState: $($test.InDesiredState)"
+          if (-not $test.InDesiredState) { Write-Error "Expected compliant after remediation"; exit 1 }
+          Write-Host "OK: Compliant after remediation" -ForegroundColor Green
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-packages
+          path: output/
+          retention-days: 7
