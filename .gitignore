@@ -1,0 +1,16 @@
+# Build artifacts
+*.mof
+*.zip
+output/
+**/localhost.mof
+
+# IDE
+.vscode/
+*.code-workspace
+
+# OS
+.DS_Store
+Thumbs.db
+
+# PowerShell
+PSModulePath/
